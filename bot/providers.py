@@ -18,7 +18,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
         name="gemini",
         env_key="GEMINI_API_KEY",
         base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-        default_model="gemini-3.5-flash-lite",
+        default_model="gemini-4-hydrogen",
     ),
     "openai": ProviderSpec(
         name="openai",
