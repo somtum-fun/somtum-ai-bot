@@ -643,9 +643,11 @@ async def execute_tool(
                 )
                 if rd.is_success:
                     seen: set[int] = set()
+                    idx = rd.text.find("discussions-list")
+                    search_html = rd.text[idx:] if idx != -1 else rd.text
                     for m in re.finditer(
                         rf'href="/{re.escape(repo)}/discussions/(\d+)"[^>]*>(.*?)</a>',
-                        rd.text,
+                        search_html,
                         re.S,
                     ):
                         num = int(m.group(1))
