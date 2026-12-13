@@ -1,0 +1,593 @@
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+from typing import Any
+import httpx
+
+API_BASE = os.getenv("SOMTUM_API_BASE", "https://api.somtum.fun").rstrip("/")
+WEB_BASE = os.getenv("SOMTUM_WEB_BASE", "https://osu.somtum.fun").rstrip("/")
+LINK_GATEWAY_URL = os.getenv("LINK_GATEWAY_URL", "").rstrip("/")
+MANIFEST_URL = os.getenv("SOMTUM_DL_MANIFEST", "https://dl.somtum.fun/manifest.json")
+WIKI_RAW = os.getenv("SOMTUM_WIKI_RAW", "https://raw.githubusercontent.com/somtum-fun/somtum-wiki/main").rstrip("/")
+
+# Optional read-only OAuth2 client_credentials (scope=public ONLY) for /api/v2/* endpoints like beatmap search
+OAUTH_CLIENT_ID = os.getenv("SOMTUM_OAUTH_CLIENT_ID", "").strip()
+OAUTH_CLIENT_SECRET = os.getenv("SOMTUM_OAUTH_CLIENT_SECRET", "").strip()
+_v2_token: dict[str, Any] = {"token": None, "expires_at": 0.0}
+
+
+async def _get_v2_token(http: httpx.AsyncClient) -> str | None:
+    if not (OAUTH_CLIENT_ID and OAUTH_CLIENT_SECRET):
+        return None
+    import time
+    now = time.monotonic()
+    if _v2_token["token"] and now < _v2_token["expires_at"] - 60:
+        return _v2_token["token"]
+    r = await http.post(
+        f"{WEB_BASE}/oauth/token",
+        json={
+            "client_id": int(OAUTH_CLIENT_ID) if OAUTH_CLIENT_ID.isdigit() else OAUTH_CLIENT_ID,
+            "client_secret": OAUTH_CLIENT_SECRET,
+            "grant_type": "client_credentials",
+            "scope": "public",
+        },
+        headers={"Accept": "application/json"},
+    )
+    if not r.is_success:
+        return None
+    data = r.json()
+    _v2_token["token"] = data.get("access_token")
+    _v2_token["expires_at"] = now + float(data.get("expires_in", 3600))
+    return _v2_token["token"]
+
+# Known public somtum-wiki pages (read-only markdown)
+WIKI_PAGES: dict[str, str] = {
+    p: f"wiki/{p}/en.md"
+    for p in (
+        "API",
+        "Beatmap_ranking_procedure",
+        "Beatmap_ranking_procedure/Ranking_queue",
+        "Bot_account",
+        "Brand_identity",
+        "Client/Release_stream",
+        "Custom_rulesets",
+        "Daily_challenge",
+        "FAQ",
+        "Help_centre",
+        "Help_centre/Common_problems",
+        "Help_centre/Reporting_a_bug",
+        "Help_centre/Reporting_a_security_problem",
+        "Help_centre/Upgrading_to_lazer",
+        "History_of_somtum.fun",
+        "Lazer_private_server",
+        "Lazer_private_server/Platforms",
+        "Legal",
+        "Legal/Copyright",
+        "Legal/Privacy",
+        "Legal/Restrictions",
+        "Legal/Rules",
+        "Legal/Terms",
+        "Main_page",
+        "Map_of_the_day",
+        "Old_clients",
+        "Open_source",
+        "osu!dan",
+        "osu!droid",
+        "People/Staff_log",
+        "People/Team",
+        "People/User_groups",
+        "People/User_title",
+        "People/Users_with_unique_titles",
+        "Performance_points",
+        "Performance_points/Custom_speed_glitch",
+        "Relax_and_Autopilot",
+        "Reporting_bad_behaviour/Abuse",
+        "Rules",
+        "Rules/AI_policy",
+        "Rules/Tablet_filters",
+        "Rules/Visual_content_considerations",
+        "Social_media",
+        "Stable_client",
+        "Stable_private_server",
+        "TomYum_(server)",
+        "Tools",
+        "Tournaments",
+        "Tournaments/Tournament_client",
+        "TumThai_and_TumThai!Next",
+        "Why_somtum.fun",
+    )
+}
+
+MODE_MAP = {
+    "vn!osu": 0, "osu": 0, "std": 0, "standard": 0,
+    "vn!taiko": 1, "taiko": 1,
+    "vn!catch": 2, "catch": 2, "ctb": 2,
+    "vn!mania": 3, "mania": 3,
+    "rx!osu": 4, "rx": 4, "relax": 4,
+    "rx!taiko": 5,
+    "rx!catch": 6,
+    "ap!osu": 8, "ap": 8, "autopilot": 8,
+}
+
+# Explicit allowlist of safe public player info fields (never expose email/ip/client/priv internals)
+SAFE_PLAYER_INFO_FIELDS = ("id", "name", "country", "creation_time", "latest_activity", "clan_id", "clan_name", "clan_tag")
+
+
+def _parse_mode(mode: str | int | None) -> int:
+    if isinstance(mode, int):
+        return mode
+    if not mode:
+        return 0
+    s = str(mode).strip().lower()
+    if s.isdigit():
+        return int(s)
+    return MODE_MAP.get(s, 0)
+
+
+def _sanitize_player_info(raw: dict[str, Any]) -> dict[str, Any]:
+    return {k: raw[k] for k in SAFE_PLAYER_INFO_FIELDS if k in raw}
+
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_server_status",
+            "description": "Get live somtum.fun online player count, total registered users, clans, and latest TumThai / TumThai!Next / Somtum Launcher versions.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_player_profile",
+            "description": "Get a player's public somtum.fun profile and stats (pp, rank, accuracy, playcount, country) across vanilla, relax, and autopilot modes.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Player username on somtum.fun"},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_player_scores",
+            "description": "Get a player's public top ('best') or recent ('recent') scores on somtum.fun.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Player username"},
+                    "scope": {"type": "string", "enum": ["best", "recent"], "default": "best"},
+                    "mode": {"type": "string", "description": "Mode: osu, taiko, catch, mania, rx (rx!osu), rx!taiko, rx!catch, ap (ap!osu)", "default": "osu"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_lazer_or_custom_scores",
+            "description": "Get a player's osu!lazer, Relax/AP, or custom ruleset (touhosu, sentakki, rush, tau, bosu, hishigata, swing, etc.) top ('best') or recent ('recent') scores from osu.somtum.fun.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Player username on somtum.fun"},
+                    "mode": {"type": "string", "description": "Mode or custom ruleset slug: osu, taiko, fruits, mania, osurx, osuap, touhosu, sentakki, rush, tau, bosu, hishigata, swing", "default": "osu"},
+                    "scope": {"type": "string", "enum": ["best", "recent"], "default": "best"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_beatmaps",
+            "description": "Search beatmapsets on osu.somtum.fun via public API v2 (requires optional public-scope OAuth client credentials).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Beatmap title, artist, or mapper"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_leaderboard",
+            "description": "Get the top players (by total PP) on somtum.fun's global or country leaderboard for a mode/variant.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "description": "Mode: osu, taiko, catch, mania, rx, rx!taiko, rx!catch, ap", "default": "osu"},
+                    "country": {"type": "string", "description": "Optional 2-letter country code (e.g. TH, US, JP)"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 15, "default": 10},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_top_plays",
+            "description": "Get the server-wide highest PP single plays (Top Plays ranking) on somtum.fun for any standard mode (osu, taiko, fruits, mania), variant (vanilla, relax, autopilot, ez, fl, td, dr), OR custom ruleset (touhosu, sentakki, rush, tau, bosu, hishigata, swing, etc.). Use this whenever someone asks for the highest PP play / top play on the server (NOT get_leaderboard).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "description": "Ruleset or custom ruleset slug: osu, taiko, fruits (or catch), mania, touhosu, sentakki, rush, tau, bosu, hishigata, swing, etc.", "default": "osu"},
+                    "variant": {"type": "string", "description": "Optional variant (for standard modes): vanilla (default), relax, autopilot, ez, fl, td, dr", "default": "vanilla"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 15, "default": 10},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_players",
+            "description": "Search for public somtum.fun players by partial username.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Username substring to search"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_wiki_page",
+            "description": f"Read an official somtum.fun wiki page. Available pages: {', '.join(WIKI_PAGES.keys())}",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "page": {"type": "string", "description": "Wiki page name from the available pages list"},
+                },
+                "required": ["page"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_recent_releases",
+            "description": "Get the latest public GitHub releases and changelogs for TumThai, somtum-launcher, or tosu.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "enum": ["TumThai", "somtum-launcher", "tosu"], "default": "TumThai"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_channel_polls",
+            "description": "Read active or recent Discord polls and recent public chat feedback in the current Discord channel.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 5, "maximum": 50, "default": 25},
+                },
+                "required": [],
+            },
+        },
+    },
+]
+
+
+async def execute_tool(
+    http: httpx.AsyncClient,
+    name: str,
+    args: dict[str, Any],
+    discord_channel: Any = None,
+) -> str:
+    try:
+        if name == "get_server_status":
+            r_cnt = await http.get(f"{API_BASE}/v1/get_player_count")
+            r_man = await http.get(MANIFEST_URL)
+            counts = r_cnt.json().get("counts", {}) if r_cnt.is_success else {}
+            man = r_man.json() if r_man.is_success else {}
+            online_list = []
+            if LINK_GATEWAY_URL:
+                try:
+                    r_on = await http.get(f"{LINK_GATEWAY_URL}/online", timeout=3.0)
+                    if r_on.is_success:
+                        online_list = r_on.json().get("online", [])
+                except Exception:
+                    pass
+            return json.dumps({
+                "counts": counts,
+                "online_players": online_list,
+                "latest_versions": {
+                    "tumthai": man.get("lazer", {}).get("version"),
+                    "tumthai_next": man.get("lazer_next", {}).get("version"),
+                    "launcher": man.get("self", {}).get("version"),
+                    "wine": man.get("wine", {}).get("version"),
+                },
+            })
+
+        if name == "get_player_profile":
+            r = await http.get(f"{API_BASE}/v1/get_player_info", params={"name": args["name"], "scope": "all"})
+            if not r.is_success:
+                return json.dumps({"error": f"Player lookup failed (HTTP {r.status_code})"})
+            data = r.json()
+            player = data.get("player")
+            if not player:
+                return json.dumps({"error": "Player not found"})
+            return json.dumps({
+                "info": _sanitize_player_info(player.get("info", {})),
+                "stats": player.get("stats", {}),
+                "profile_url": f"https://osu.somtum.fun/users/{player.get('info', {}).get('id')}",
+            })
+
+        if name == "get_player_scores":
+            scope = args.get("scope", "best")
+            mode = _parse_mode(args.get("mode", "osu"))
+            limit = max(1, min(10, int(args.get("limit", 5))))
+            r = await http.get(
+                f"{API_BASE}/v1/get_player_scores",
+                params={"name": args["name"], "scope": scope, "mode": mode, "limit": limit},
+            )
+            if not r.is_success:
+                return json.dumps({"error": f"Scores lookup failed (HTTP {r.status_code})"})
+            scores = r.json().get("scores", [])[:limit]
+            trimmed = []
+            for s in scores:
+                bm = s.get("beatmap") or {}
+                trimmed.append({
+                    "id": s.get("id"),
+                    "beatmap": f"{bm.get('artist', '?')} - {bm.get('title', '?')} [{bm.get('version', '?')}]",
+                    "beatmap_id": bm.get("id"),
+                    "stars": bm.get("diff"),
+                    "pp": s.get("pp"),
+                    "acc": s.get("acc"),
+                    "grade": s.get("grade"),
+                    "max_combo": s.get("max_combo"),
+                    "mods": s.get("mods"),
+                    "n300": s.get("n300"),
+                    "n100": s.get("n100"),
+                    "n50": s.get("n50"),
+                    "nmiss": s.get("nmiss"),
+                    "play_time": s.get("play_time"),
+                })
+            return json.dumps({"mode": mode, "scope": scope, "scores": trimmed})
+
+        if name == "get_lazer_or_custom_scores":
+            # Resolve username -> numeric user_id via public v1 lookup
+            r_u = await http.get(f"{API_BASE}/v1/get_player_info", params={"name": args["name"], "scope": "info"})
+            if not r_u.is_success or not r_u.json().get("player"):
+                return json.dumps({"error": f"Player '{args['name']}' not found"})
+            uid = r_u.json()["player"]["info"]["id"]
+            mode = str(args.get("mode", "osu")).strip().lower()
+            scope = "recent" if args.get("scope") == "recent" else "best"
+            limit = max(1, min(10, int(args.get("limit", 5))))
+            r = await http.get(
+                f"{WEB_BASE}/users/{uid}/scores/{scope}",
+                params={"mode": mode, "limit": limit},
+                headers={"Accept": "application/json"},
+            )
+            if not r.is_success:
+                return json.dumps({"error": f"Lazer/custom scores lookup failed for mode='{mode}' (HTTP {r.status_code})"})
+            trimmed = []
+            for s in (r.json() or [])[:limit]:
+                bm = s.get("beatmap") or {}
+                bms = s.get("beatmapset") or {}
+                mods = [m.get("acronym") for m in (s.get("mods") or []) if isinstance(m, dict) and m.get("acronym")]
+                trimmed.append({
+                    "id": s.get("id"),
+                    "custom_ruleset": (s.get("custom_ruleset") or {}).get("name"),
+                    "beatmap": f"{bms.get('artist', '?')} - {bms.get('title', '?')} [{bm.get('version', '?')}]",
+                    "stars": bm.get("difficulty_rating"),
+                    "pp": s.get("pp"),
+                    "accuracy": round(float(s.get("accuracy", 0)) * 100, 2) if s.get("accuracy") is not None else None,
+                    "rank": s.get("rank"),
+                    "max_combo": s.get("max_combo"),
+                    "total_score": s.get("total_score"),
+                    "mods": mods,
+                    "ended_at": s.get("ended_at"),
+                })
+            return json.dumps({"user_id": uid, "mode": mode, "scope": scope, "scores": trimmed})
+
+        if name == "search_beatmaps":
+            token = await _get_v2_token(http)
+            if not token:
+                return json.dumps({"error": "API v2 beatmap search is not configured (set SOMTUM_OAUTH_CLIENT_ID and SOMTUM_OAUTH_CLIENT_SECRET with public scope)."})
+            limit = max(1, min(10, int(args.get("limit", 5))))
+            r = await http.get(
+                f"{WEB_BASE}/api/v2/beatmapsets/search",
+                params={"q": args["query"]},
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            )
+            if not r.is_success:
+                return json.dumps({"error": f"Beatmap search failed (HTTP {r.status_code})"})
+            sets = [
+                {
+                    "id": s.get("id"),
+                    "artist": s.get("artist"),
+                    "title": s.get("title"),
+                    "creator": s.get("creator"),
+                    "status": s.get("status"),
+                    "url": f"{WEB_BASE}/beatmapsets/{s.get('id')}",
+                }
+                for s in (r.json().get("beatmapsets") or [])[:limit]
+            ]
+            return json.dumps({"beatmapsets": sets})
+
+        if name == "get_leaderboard":
+            mode = _parse_mode(args.get("mode", "osu"))
+            limit = max(1, min(15, int(args.get("limit", 10))))
+            params: dict[str, Any] = {"mode": mode, "limit": limit}
+            if args.get("country"):
+                params["country"] = str(args["country"]).strip().lower()
+            r = await http.get(f"{API_BASE}/v1/get_leaderboard", params=params)
+            if not r.is_success:
+                return json.dumps({"error": f"Leaderboard lookup failed (HTTP {r.status_code})"})
+            lb = r.json().get("leaderboard", [])[:limit]
+            return json.dumps({"mode": mode, "leaderboard": lb})
+
+        if name == "get_top_plays":
+            raw_mode = str(args.get("mode", "osu")).strip().lower()
+            mode_aliases = {
+                "std": "osu", "standard": "osu", "osu": "osu",
+                "taiko": "taiko",
+                "catch": "fruits", "ctb": "fruits", "fruits": "fruits",
+                "mania": "mania",
+            }
+            variant = str(args.get("variant") or "").strip().lower()
+            if raw_mode in ("rx", "relax", "rx!osu", "osurx"):
+                raw_mode, variant = "osu", "rx"
+            elif raw_mode in ("ap", "autopilot", "ap!osu", "osuap"):
+                raw_mode, variant = "osu", "ap"
+            elif raw_mode == "rx!taiko":
+                raw_mode, variant = "taiko", "rx"
+            elif raw_mode == "rx!catch":
+                raw_mode, variant = "fruits", "rx"
+            mode = mode_aliases.get(raw_mode, raw_mode)
+            if variant in ("", "vanilla", "all", "vn"):
+                variant = ""
+            elif variant == "relax":
+                variant = "rx"
+            elif variant == "autopilot":
+                variant = "ap"
+            limit = max(1, min(15, int(args.get("limit", 10))))
+            params = {"variant": variant} if variant else {}
+            r = await http.get(
+                f"{WEB_BASE}/rankings/top-plays/{mode}",
+                params=params,
+                follow_redirects=True,
+                timeout=15.0,
+            )
+            if not r.is_success:
+                return json.dumps({"error": f"Top plays lookup failed (HTTP {r.status_code})"})
+            m = re.search(r'data-props="([^"]+)"\s+data-react="ranking-top-plays"', r.text)
+            if not m:
+                return json.dumps({"error": "Top plays data not found on page"})
+            props = json.loads(html.unescape(m.group(1)))
+            scores = (props.get("scores") or [])[:limit]
+            out = []
+            for idx, s in enumerate(scores, start=int(props.get("first_score_rank") or 1)):
+                bm = s.get("beatmap") or {}
+                bms = s.get("beatmapset") or {}
+                u = s.get("user") or {}
+                stats = s.get("statistics") or {}
+                mods = [
+                    mod.get("acronym")
+                    for mod in (s.get("mods") or [])
+                    if isinstance(mod, dict) and mod.get("acronym")
+                ]
+                acc = s.get("accuracy")
+                out.append({
+                    "rank": idx,
+                    "player": u.get("username"),
+                    "country": u.get("country_code"),
+                    "beatmap": f"{bms.get('artist', '?')} - {bms.get('title', '?')} [{bm.get('version', '?')}]",
+                    "stars": bm.get("difficulty_rating"),
+                    "pp": round(float(s["pp"]), 2) if s.get("pp") is not None else None,
+                    "accuracy": round(float(acc) * 100, 2) if acc is not None else None,
+                    "max_combo": s.get("max_combo"),
+                    "misses": stats.get("miss", 0),
+                    "mods": mods,
+                    "ended_at": s.get("ended_at"),
+                })
+            return json.dumps({
+                "mode": mode,
+                "variant": variant or "vanilla",
+                "url": str(r.url),
+                "top_plays": out,
+            })
+
+        if name == "search_players":
+            r = await http.get(f"{API_BASE}/v1/search_players", params={"q": args["query"]})
+            if not r.is_success:
+                return json.dumps({"error": f"Search failed (HTTP {r.status_code})"})
+            return json.dumps({"results": (r.json().get("result") or [])[:10]})
+
+        if name == "read_wiki_page":
+            page = args["page"].strip()
+            # Match case-insensitively or by substring
+            rel = WIKI_PAGES.get(page)
+            if not rel:
+                low = page.lower()
+                for k, v in WIKI_PAGES.items():
+                    if k.lower() == low or low in k.lower():
+                        rel = v
+                        page = k
+                        break
+            if not rel:
+                return json.dumps({"error": "Unknown wiki page", "available_pages": list(WIKI_PAGES.keys())})
+            r = await http.get(f"{WIKI_RAW}/{rel}")
+            if not r.is_success:
+                return json.dumps({"error": f"Wiki fetch failed (HTTP {r.status_code})"})
+            text = re.sub(r"<!--.*?-->", "", r.text, flags=re.S).strip()
+            return json.dumps({"page": page, "url": f"https://osu.somtum.fun/wiki/en/{page}", "content": text[:6000]})
+
+        if name == "get_recent_releases":
+            repo = args.get("repo", "TumThai")
+            if repo not in ("TumThai", "somtum-launcher", "tosu"):
+                return json.dumps({"error": "Unsupported repo"})
+            limit = max(1, min(5, int(args.get("limit", 3))))
+            r = await http.get(
+                f"https://api.github.com/repos/somtum-fun/{repo}/releases",
+                params={"per_page": limit},
+                headers={"Accept": "application/vnd.github+json"},
+            )
+            if not r.is_success:
+                return json.dumps({"error": f"GitHub API error (HTTP {r.status_code})"})
+            out = [
+                {
+                    "tag": rel.get("tag_name"),
+                    "name": rel.get("name"),
+                    "prerelease": rel.get("prerelease"),
+                    "published_at": rel.get("published_at"),
+                    "url": rel.get("html_url"),
+                    "body": (rel.get("body") or "")[:1000],
+                }
+                for rel in r.json()[:limit]
+            ]
+            return json.dumps({"repo": f"somtum-fun/{repo}", "releases": out})
+
+        if name == "read_channel_polls":
+            if discord_channel is None:
+                return json.dumps({"error": "No Discord channel context"})
+            limit = max(5, min(50, int(args.get("limit", 25))))
+            polls = []
+            async for msg in discord_channel.history(limit=limit):
+                poll = getattr(msg, "poll", None)
+                if poll is not None:
+                    answers = [
+                        {"text": a.text, "votes": a.vote_count}
+                        for a in (poll.answers or [])
+                    ]
+                    polls.append({
+                        "author": msg.author.display_name,
+                        "question": poll.question,
+                        "total_votes": poll.total_votes,
+                        "finalized": poll.is_finalised(),
+                        "answers": answers,
+                        "created_at": msg.created_at.isoformat(),
+                    })
+            return json.dumps({"polls": polls})
+
+        return json.dumps({"error": f"Unknown tool '{name}'"})
+    except Exception as exc:
+        return json.dumps({"error": f"Tool '{name}' failed: {type(exc).__name__}: {exc}"})
