@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import html
+import ipaddress
 import json
 import os
 import re
+import socket
 from typing import Any
+from urllib.parse import urljoin, urlparse
 import httpx
 
 API_BASE = os.getenv("SOMTUM_API_BASE", "https://api.somtum.fun").rstrip("/")
@@ -121,8 +125,38 @@ PUBLIC_GITHUB_REPOS: dict[str, str] = {
     "somtum-fun/TumThai": "master",
     "somtum-fun/somtum-launcher": "main",
     "somtum-fun/TomYum-OSS": "master",
+    "ppy/osu-wiki": "master",
 }
 _github_tree_cache: dict[str, tuple[list[str], float]] = {}
+
+BRAVE_SEARCH_API_KEY = os.getenv("BRAVE_SEARCH_API_KEY", "").strip()
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "").strip()
+_BLOCKED_HOSTS = {"localhost", "somtum-link-gateway", "redis", "db", "mysql", "mariadb", "server", "web"}
+
+
+def _validate_public_https_url(raw_url: str) -> str:
+    """SSRF guard: allow only https:// URLs whose resolved IPs are strictly global public unicast."""
+    parsed = urlparse(raw_url.strip())
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("Only public https:// URLs are allowed")
+    host = parsed.hostname.lower().rstrip(".")
+    if host in _BLOCKED_HOSTS or "." not in host or host.endswith((".local", ".internal", ".lan", ".localhost")):
+        raise ValueError(f"Blocked non-public hostname '{host}'")
+    infos = socket.getaddrinfo(host, parsed.port or 443, proto=socket.IPPROTO_TCP)
+    if not infos:
+        raise ValueError(f"Could not resolve '{host}'")
+    for info in infos:
+        ip_obj = ipaddress.ip_address(info[4][0])
+        if (
+            not ip_obj.is_global
+            or ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+        ):
+            raise ValueError(f"Blocked non-public IP for '{host}'")
+    return raw_url.strip()
 
 
 def _parse_mode(mode: str | int | None) -> int:
@@ -216,11 +250,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_leaderboard",
-            "description": "Get the top players (by total PP) on somtum.fun's global or country leaderboard for a mode/variant.",
+            "description": "Get the top players (or teams/clans) on somtum.fun's global or country leaderboard for ANY standard mode (osu, taiko, catch, mania), variant (rx, rx!taiko, rx!catch, ap, ez, fl, td, dr), custom ruleset (touhosu, sentakki, rush, tau, bosu, hishigata, swing, etc.), or 'team'/'clan' ranking.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "mode": {"type": "string", "description": "Mode: osu, taiko, catch, mania, rx, rx!taiko, rx!catch, ap", "default": "osu"},
+                    "mode": {"type": "string", "description": "Mode, mod variant, custom ruleset slug, or 'team': osu, taiko, catch, mania, rx, rx!taiko, rx!catch, ap, ez, fl, td, dr, touhosu, sentakki, rush, tau, bosu, hishigata, swing, team", "default": "osu"},
                     "country": {"type": "string", "description": "Optional 2-letter country code (e.g. TH, US, JP)"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 15, "default": 10},
                 },
@@ -262,13 +296,59 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_wiki_page",
-            "description": f"Read an official somtum.fun wiki page. Tip: use 'Lazer_private_server/Platforms' for ALL OS/distro install steps (Windows, Linux, Arch/AUR, NixOS flake, Gentoo/Fedora, macOS, Android). Available pages: {', '.join(WIKI_PAGES.keys())}",
+            "description": f"Read an official somtum.fun wiki page (supports English 'en' and Thai 'th'). Tip: use 'Lazer_private_server/Platforms' for ALL OS/distro install steps (Windows, Linux, Arch/AUR, NixOS flake, Gentoo/Fedora, macOS, Android). Available pages: {', '.join(WIKI_PAGES.keys())}",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "page": {"type": "string", "description": "Wiki page name from the available pages list"},
+                    "lang": {"type": "string", "enum": ["en", "th"], "default": "en", "description": "Language ('th' for Thai, 'en' for English; auto-falls back to 'en')"},
                 },
                 "required": ["page"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_official_osu_wiki",
+            "description": "Search or read upstream official osu! wiki articles (osu.ppy.sh/wiki via ppy/osu-wiki) for general osu! mechanics, mods (DA, CL, EZ, etc.), PP/CSR concepts, mapping, skinning, or gameplay terms in English or Thai.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keywords to search osu-wiki article paths (used when path is omitted)"},
+                    "path": {"type": "string", "description": "Exact osu-wiki article path (e.g. 'Gameplay/Game_modifier/Difficulty_Adjust' or 'Performance_points')"},
+                    "lang": {"type": "string", "default": "en", "description": "Language code ('en', 'th', 'ja', 'id', 'ko', 'zh', etc.; falls back to 'en')"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the public web (Wikipedia EN/TH, GitHub public issues & repos, StackExchange Linux/tech Q&A, or Brave/Tavily web search) for general facts, songs/artists, Linux/Windows errors, or external osu! tools.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query"},
+                    "lang": {"type": "string", "default": "en", "description": "Preferred Wikipedia language ('en', 'th', 'ja', etc.)"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_web_page",
+            "description": "Fetch and read text from a public https:// URL (e.g. a link shared in Discord chat or returned by web_search).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Public https:// URL to read"},
+                },
+                "required": ["url"],
             },
         },
     },
@@ -491,16 +571,50 @@ async def execute_tool(
             return json.dumps({"beatmapsets": sets})
 
         if name == "get_leaderboard":
-            mode = _parse_mode(args.get("mode", "osu"))
+            raw_mode = str(args.get("mode", "osu")).strip().lower()
             limit = max(1, min(15, int(args.get("limit", 10))))
-            params: dict[str, Any] = {"mode": mode, "limit": limit}
-            if args.get("country"):
-                params["country"] = str(args["country"]).strip().lower()
-            r = await http.get(f"{API_BASE}/v1/get_leaderboard", params=params)
+            country = str(args["country"]).strip().upper() if args.get("country") else ""
+            # Fast v1 JSON API for standard + rx/ap modes
+            if raw_mode in MODE_MAP or raw_mode.isdigit():
+                mode = _parse_mode(raw_mode)
+                params: dict[str, Any] = {"mode": mode, "limit": limit}
+                if country:
+                    params["country"] = country.lower()
+                r = await http.get(f"{API_BASE}/v1/get_leaderboard", params=params)
+                if not r.is_success:
+                    return json.dumps({"error": f"Leaderboard lookup failed (HTTP {r.status_code})"})
+                lb = r.json().get("leaderboard", [])[:limit]
+                return json.dumps({"mode": mode, "leaderboard": lb})
+            # Web ranking table for custom rulesets, mod variants (ez/fl/td/dr), or team/clan rankings
+            ua_hdr = {"User-Agent": "somtum-ai-bot/1.0"}
+            if raw_mode in ("team", "teams", "clan", "clans"):
+                url = f"{WEB_BASE}/rankings/osu/team"
+                qparams: dict[str, Any] = {}
+            elif raw_mode in ("ez", "fl", "td", "dr"):
+                url = f"{WEB_BASE}/rankings/osu/performance"
+                qparams = {"variant": raw_mode}
+                if country:
+                    qparams["country"] = country
+            else:
+                url = f"{WEB_BASE}/rankings/rulesets/{raw_mode}"
+                qparams = {"country": country} if country else {}
+            r = await http.get(url, params=qparams, headers=ua_hdr, follow_redirects=True, timeout=12.0)
             if not r.is_success:
-                return json.dumps({"error": f"Leaderboard lookup failed (HTTP {r.status_code})"})
-            lb = r.json().get("leaderboard", [])[:limit]
-            return json.dumps({"mode": mode, "leaderboard": lb})
+                return json.dumps({"error": f"Ranking lookup failed for '{raw_mode}' (HTTP {r.status_code})"})
+            rows = []
+            for tr in re.findall(r'<tr[^>]*class="[^"]*ranking-page-table__row[^"]*"[^>]*>(.*?)</tr>', r.text, re.S):
+                if "ranking-page-table__row--inactive" in tr:
+                    continue
+                cols = [
+                    re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", td))).strip()
+                    for td in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)
+                ]
+                cols = [c for c in cols if c]
+                if cols:
+                    rows.append(cols)
+                if len(rows) >= limit:
+                    break
+            return json.dumps({"mode": raw_mode, "url": str(r.url), "rows": rows})
 
         if name == "get_top_plays":
             raw_mode = str(args.get("mode", "osu")).strip().lower()
@@ -581,6 +695,7 @@ async def execute_tool(
 
         if name == "read_wiki_page":
             page = args["page"].strip()
+            lang = "th" if str(args.get("lang", "en")).strip().lower() == "th" else "en"
             # Match case-insensitively or by substring
             rel = WIKI_PAGES.get(page)
             if not rel:
@@ -592,11 +707,216 @@ async def execute_tool(
                         break
             if not rel:
                 return json.dumps({"error": "Unknown wiki page", "available_pages": list(WIKI_PAGES.keys())})
-            r = await http.get(f"{WIKI_RAW}/{rel}")
+            target_rel = rel.replace("/en.md", f"/{lang}.md") if lang != "en" else rel
+            r = await http.get(f"{WIKI_RAW}/{target_rel}")
+            if not r.is_success and lang != "en":
+                lang = "en"
+                r = await http.get(f"{WIKI_RAW}/{rel}")
             if not r.is_success:
                 return json.dumps({"error": f"Wiki fetch failed (HTTP {r.status_code})"})
             text = re.sub(r"<!--.*?-->", "", r.text, flags=re.S).strip()
-            return json.dumps({"page": page, "url": f"https://osu.somtum.fun/wiki/en/{page}", "content": text[:14000]})
+            return json.dumps({"page": page, "lang": lang, "url": f"https://osu.somtum.fun/wiki/{lang}/{page}", "content": text[:14000]})
+
+        if name == "read_official_osu_wiki":
+            lang = re.sub(r"[^a-z-]", "", str(args.get("lang", "en")).strip().lower()) or "en"
+            path = str(args.get("path") or "").strip().strip("/")
+            if path.startswith("wiki/"):
+                path = path[5:]
+            if path.endswith(".md"):
+                path = path.rsplit("/", 1)[0]
+            ua_hdr = {"User-Agent": "somtum-ai-bot/1.0", "Accept": "application/vnd.github+json"}
+            if path:
+                if ".." in path.split("/"):
+                    return json.dumps({"error": "Invalid wiki path"})
+                r = await http.get(f"https://raw.githubusercontent.com/ppy/osu-wiki/master/wiki/{path}/{lang}.md", headers=ua_hdr, timeout=10.0)
+                if not r.is_success and lang != "en":
+                    lang = "en"
+                    r = await http.get(f"https://raw.githubusercontent.com/ppy/osu-wiki/master/wiki/{path}/en.md", headers=ua_hdr, timeout=10.0)
+                if not r.is_success:
+                    return json.dumps({"error": f"osu-wiki article '{path}' not found (HTTP {r.status_code})"})
+                text = re.sub(r"<!--.*?-->", "", r.text, flags=re.S).strip()
+                return json.dumps({
+                    "path": path,
+                    "lang": lang,
+                    "url": f"https://osu.ppy.sh/wiki/{lang}/{path}",
+                    "content": text[:10000],
+                })
+            query = str(args.get("query") or "").strip().lower()
+            if not query:
+                return json.dumps({"error": "Provide 'query' or 'path'"})
+            import time as _time
+            now = _time.monotonic()
+            cached = _github_tree_cache.get("ppy/osu-wiki")
+            if cached and now - cached[1] < 1800:
+                articles = cached[0]
+            else:
+                rt = await http.get(
+                    "https://api.github.com/repos/ppy/osu-wiki/git/trees/master",
+                    params={"recursive": "1"},
+                    headers=ua_hdr,
+                    timeout=15.0,
+                )
+                if not rt.is_success:
+                    return json.dumps({"error": f"osu-wiki index lookup failed (HTTP {rt.status_code})"})
+                articles = [
+                    item["path"][5:-6]
+                    for item in (rt.json().get("tree") or [])
+                    if item.get("type") == "blob" and item["path"].startswith("wiki/") and item["path"].endswith("/en.md")
+                ]
+                _github_tree_cache["ppy/osu-wiki"] = (articles, now)
+            tokens = [t for t in re.split(r"[\s/_-]+", query) if t]
+            scored = []
+            for a in articles:
+                al = a.lower()
+                hits = sum(1 for t in tokens if t in al)
+                if hits:
+                    scored.append((hits, -len(a), a))
+            scored.sort(reverse=True)
+            return json.dumps({"query": query, "matches": [a for _, _, a in scored[:20]]})
+
+        if name == "web_search":
+            query = str(args.get("query") or "").strip()[:200]
+            if not query:
+                return json.dumps({"error": "query is required"})
+            lang = re.sub(r"[^a-z]", "", str(args.get("lang") or "en").lower())[:5] or "en"
+            if re.search(r"[\u0E00-\u0E7F]", query):
+                lang = "th"
+            ua_hdr = {"User-Agent": "somtum-ai-bot/1.0 (https://osu.somtum.fun)"}
+
+            # 1. Optional full web search engine API if configured
+            if BRAVE_SEARCH_API_KEY:
+                rb = await http.get(
+                    "https://api.search.brave.com/res/v1/web/search",
+                    params={"q": query, "count": 6},
+                    headers={**ua_hdr, "Accept": "application/json", "X-Subscription-Token": BRAVE_SEARCH_API_KEY},
+                    timeout=10.0,
+                )
+                if rb.is_success:
+                    results = [
+                        {"title": w.get("title"), "url": w.get("url"), "snippet": w.get("description")}
+                        for w in (rb.json().get("web", {}).get("results") or [])[:6]
+                    ]
+                    return json.dumps({"engine": "brave", "query": query, "results": results})
+            if TAVILY_API_KEY:
+                rt = await http.post(
+                    "https://api.tavily.com/search",
+                    json={"api_key": TAVILY_API_KEY, "query": query, "max_results": 6},
+                    headers=ua_hdr,
+                    timeout=10.0,
+                )
+                if rt.is_success:
+                    results = [
+                        {"title": w.get("title"), "url": w.get("url"), "snippet": (w.get("content") or "")[:300]}
+                        for w in (rt.json().get("results") or [])[:6]
+                    ]
+                    return json.dumps({"engine": "tavily", "query": query, "results": results})
+
+            # 2. Keyless multi-source public search: Wikipedia (lang + en) + GitHub global + StackExchange
+            async def _wiki(wlang: str) -> list[dict[str, Any]]:
+                try:
+                    rw = await http.get(
+                        f"https://{wlang}.wikipedia.org/w/api.php",
+                        params={"action": "query", "list": "search", "srsearch": query, "format": "json", "srlimit": 3},
+                        headers=ua_hdr,
+                        timeout=8.0,
+                    )
+                    if not rw.is_success:
+                        return []
+                    out = []
+                    for it in (rw.json().get("query", {}).get("search") or [])[:3]:
+                        snip = re.sub(r"<[^>]+>", "", html.unescape(it.get("snippet") or "")).strip()
+                        title = it.get("title", "")
+                        out.append({
+                            "source": f"wikipedia-{wlang}",
+                            "title": title,
+                            "url": f"https://{wlang}.wikipedia.org/wiki/{title.replace(' ', '_')}",
+                            "snippet": snip,
+                        })
+                    return out
+                except Exception:
+                    return []
+
+            async def _github() -> list[dict[str, Any]]:
+                try:
+                    rg = await http.get(
+                        "https://api.github.com/search/issues",
+                        params={"q": query, "per_page": 3},
+                        headers={**ua_hdr, "Accept": "application/vnd.github+json"},
+                        timeout=8.0,
+                    )
+                    if not rg.is_success:
+                        return []
+                    return [
+                        {
+                            "source": "github",
+                            "title": it.get("title"),
+                            "url": it.get("html_url"),
+                            "snippet": (it.get("body") or "")[:220].replace("\n", " "),
+                        }
+                        for it in (rg.json().get("items") or [])[:3]
+                    ]
+                except Exception:
+                    return []
+
+            async def _stackex() -> list[dict[str, Any]]:
+                try:
+                    rs = await http.get(
+                        "https://api.stackexchange.com/2.3/search/advanced",
+                        params={"order": "desc", "sort": "relevance", "q": query, "site": "stackoverflow", "pagesize": 2},
+                        headers=ua_hdr,
+                        timeout=8.0,
+                    )
+                    ru = await http.get(
+                        "https://api.stackexchange.com/2.3/search/advanced",
+                        params={"order": "desc", "sort": "relevance", "q": query, "site": "unix", "pagesize": 2},
+                        headers=ua_hdr,
+                        timeout=8.0,
+                    )
+                    items = []
+                    for r_x, sname in ((ru, "unix.stackexchange"), (rs, "stackoverflow")):
+                        if r_x.is_success:
+                            for it in (r_x.json().get("items") or [])[:2]:
+                                items.append({
+                                    "source": sname,
+                                    "title": html.unescape(it.get("title") or ""),
+                                    "url": it.get("link"),
+                                    "answered": it.get("is_answered"),
+                                })
+                    return items
+                except Exception:
+                    return []
+
+            tasks = [_wiki(lang), _github(), _stackex()]
+            if lang != "en":
+                tasks.append(_wiki("en"))
+            batches = await asyncio.gather(*tasks)
+            combined = [item for batch in batches for item in batch]
+            return json.dumps({"engine": "multi-public (wikipedia+github+stackexchange)", "query": query, "results": combined})
+
+        if name == "read_web_page":
+            target = _validate_public_https_url(str(args.get("url") or ""))
+            ua_hdr = {"User-Agent": "somtum-ai-bot/1.0 (https://osu.somtum.fun)"}
+            # Manually follow up to 3 redirects while validating EVERY hop against SSRF
+            resp = None
+            for _ in range(4):
+                resp = await http.get(target, headers=ua_hdr, follow_redirects=False, timeout=10.0)
+                if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                    target = _validate_public_https_url(urljoin(target, resp.headers["location"]))
+                    continue
+                break
+            if resp is None or not resp.is_success:
+                code = resp.status_code if resp is not None else 0
+                return json.dumps({"error": f"Fetch failed (HTTP {code})"})
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "json" in ctype:
+                return json.dumps({"url": target, "content": resp.text[:8000]})
+            raw_html = resp.text[:150000]
+            tm = re.search(r"<title[^>]*>(.*?)</title>", raw_html, re.S | re.I)
+            title = re.sub(r"\s+", " ", html.unescape(tm.group(1))).strip() if tm else ""
+            cleaned = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", raw_html, flags=re.S | re.I)
+            cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+            cleaned = re.sub(r"\s+", " ", html.unescape(cleaned)).strip()
+            return json.dumps({"url": target, "title": title[:200], "content": cleaned[:8000]})
 
         if name == "get_recent_releases":
             repo = args.get("repo", "TumThai")
