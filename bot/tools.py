@@ -253,7 +253,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_wiki_page",
-            "description": f"Read an official somtum.fun wiki page. Available pages: {', '.join(WIKI_PAGES.keys())}",
+            "description": f"Read an official somtum.fun wiki page. Tip: use 'Lazer_private_server/Platforms' for ALL OS/distro install steps (Windows, Linux, Arch/AUR, NixOS flake, Gentoo/Fedora, macOS, Android). Available pages: {', '.join(WIKI_PAGES.keys())}",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -539,7 +539,7 @@ async def execute_tool(
             if not r.is_success:
                 return json.dumps({"error": f"Wiki fetch failed (HTTP {r.status_code})"})
             text = re.sub(r"<!--.*?-->", "", r.text, flags=re.S).strip()
-            return json.dumps({"page": page, "url": f"https://osu.somtum.fun/wiki/en/{page}", "content": text[:6000]})
+            return json.dumps({"page": page, "url": f"https://osu.somtum.fun/wiki/en/{page}", "content": text[:14000]})
 
         if name == "get_recent_releases":
             repo = args.get("repo", "TumThai")
