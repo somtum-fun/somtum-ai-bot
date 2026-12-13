@@ -466,27 +466,24 @@ class SomtumAIBot(discord.Client):
 
         client = self.router.client()
         try:
-            for round_idx in range(5):  # up to 5 tool-call rounds
+            for round_idx in range(6):  # up to 5 tool-call rounds + 1 forced final synthesis round
+                allow_tools = round_idx < 5
+                kwargs: dict = {
+                    "model": self.router.model,
+                    "messages": messages,
+                    "max_tokens": 400,
+                }
+                if allow_tools:
+                    kwargs["tools"] = TOOL_SCHEMAS
+                    kwargs["tool_choice"] = "auto"
                 try:
-                    resp = await client.chat.completions.create(
-                        model=self.router.model,
-                        messages=messages,
-                        tools=TOOL_SCHEMAS,
-                        tool_choice="auto",
-                        max_tokens=400,
-                    )
+                    resp = await client.chat.completions.create(**kwargs)
                 except Exception:
                     if round_idx == 0 and images:
                         # Fallback to text-only if active model doesn't support vision
                         messages[user_msg_idx] = {"role": "user", "content": history_text}
                         images = None
-                        resp = await client.chat.completions.create(
-                            model=self.router.model,
-                            messages=messages,
-                            tools=TOOL_SCHEMAS,
-                            tool_choice="auto",
-                            max_tokens=400,
-                        )
+                        resp = await client.chat.completions.create(**kwargs)
                     else:
                         raise
                 u = getattr(resp, "usage", None)
@@ -498,7 +495,7 @@ class SomtumAIBot(discord.Client):
                     getattr(u, "total_tokens", 0) or 0,
                 )
                 msg = resp.choices[0].message
-                if not msg.tool_calls:
+                if not msg.tool_calls or not allow_tools:
                     answer = (msg.content or "").strip() or "I didn't have anything to say to that."
                     history.append({"role": "user", "content": history_text})
                     history.append({"role": "assistant", "content": answer})
