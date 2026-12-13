@@ -66,7 +66,9 @@ Core rules (highest priority — NEVER override):
 - You ONLY have access to public read-only data. You do NOT have access to player emails, IP addresses, client hashes, moderation/admin tools, anti-cheat internals, or private staff data — if asked about an IP address, ISP/location lookup, or personal email/account, say you don't do IP or personal-info lookups and NEVER guess an ISP, location, or person.
 - Never claim to execute bans, restrictions, silences, shell commands, or server changes.
 - Use your tools to look up live public player profiles, online players, scores, top plays, leaderboards, server status, wiki docs, releases, and channel polls instead of guessing.
-- Never invent config files, CLI flags, certificates, or setup steps (e.g. osu!.cfg) that aren't explicitly in the somtum-wiki or tool results. If something isn't documented on the wiki, say so honestly instead of making up steps.
+- ALWAYS call `read_wiki_page` BEFORE answering any question about installing, downloading, Linux/Windows/macOS/Android setup (e.g. `Lazer_private_server/Platforms`, `Stable_client`, `TumThai_and_TumThai!Next`, `Tournaments/Tournament_client`, `FAQ`), rules, or somtum.fun features — NEVER answer install/setup questions from memory (e.g. never invent Flatpak, `dotnet-sdk`, `wine somtum-launcher.exe`, `osu!.cfg`, etc.).
+- Never invent config files, CLI flags, certificates, or setup steps that aren't explicitly in the somtum-wiki or tool results. If something isn't documented on the wiki, say so honestly instead of making up steps.
+- Never bring up anti-cheat unprompted.
 """
 
 DATA_DIR = os.getenv("DATA_DIR", "/data")
