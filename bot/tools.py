@@ -115,6 +115,15 @@ MODE_MAP = {
 # Explicit allowlist of safe public player info fields (never expose email/ip/client/priv internals)
 SAFE_PLAYER_INFO_FIELDS = ("id", "name", "country", "creation_time", "latest_activity", "clan_id", "clan_name", "clan_tag")
 
+# Strictly allowlisted public GitHub repos for read-only issue/discussion/source lookup
+PUBLIC_GITHUB_REPOS: dict[str, str] = {
+    "ppy/osu": "master",
+    "somtum-fun/TumThai": "master",
+    "somtum-fun/somtum-launcher": "main",
+    "somtum-fun/TomYum-OSS": "master",
+}
+_github_tree_cache: dict[str, tuple[list[str], float]] = {}
+
 
 def _parse_mode(mode: str | int | None) -> int:
     if isinstance(mode, int):
@@ -273,6 +282,54 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "repo": {"type": "string", "enum": ["TumThai", "somtum-launcher", "tosu"], "default": "TumThai"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_github_issues_and_discussions",
+            "description": "Search public GitHub issues AND discussions in ppy/osu, somtum-fun/TumThai, somtum-fun/somtum-launcher, or somtum-fun/TomYum-OSS. Use this whenever a user reports a TumThai/lazer error message, crash, audio/graphics bug, or asks if an upstream osu!lazer issue has a known fix.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "enum": ["ppy/osu", "somtum-fun/TumThai", "somtum-fun/somtum-launcher", "somtum-fun/TomYum-OSS"], "default": "ppy/osu"},
+                    "query": {"type": "string", "description": "Error text or keywords (e.g. 'BASS faulted error code 3 Driver')"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 8, "default": 5},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_github_thread",
+            "description": "Read a specific public GitHub issue or discussion (title + question + comments/resolution) from ppy/osu, somtum-fun/TumThai, somtum-fun/somtum-launcher, or somtum-fun/TomYum-OSS.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "enum": ["ppy/osu", "somtum-fun/TumThai", "somtum-fun/somtum-launcher", "somtum-fun/TomYum-OSS"], "default": "ppy/osu"},
+                    "kind": {"type": "string", "enum": ["discussion", "issue"], "default": "discussion"},
+                    "number": {"type": "integer", "description": "Issue or discussion number"},
+                },
+                "required": ["number"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_public_source_file",
+            "description": "Find or read public source files in somtum-fun/TumThai, somtum-fun/somtum-launcher, somtum-fun/TomYum-OSS, or ppy/osu. Pass 'query' to search file paths, or 'path' to read a specific file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "enum": ["somtum-fun/TumThai", "somtum-fun/somtum-launcher", "somtum-fun/TomYum-OSS", "ppy/osu"], "default": "somtum-fun/TumThai"},
+                    "path": {"type": "string", "description": "Exact relative file path inside the repo to read"},
+                    "query": {"type": "string", "description": "Substring to search for file paths in the repo (used when path is omitted)"},
                 },
                 "required": [],
             },
@@ -565,6 +622,173 @@ async def execute_tool(
                 for rel in r.json()[:limit]
             ]
             return json.dumps({"repo": f"somtum-fun/{repo}", "releases": out})
+
+        if name == "search_github_issues_and_discussions":
+            repo = str(args.get("repo", "ppy/osu")).strip()
+            if repo not in PUBLIC_GITHUB_REPOS:
+                return json.dumps({"error": f"Repo '{repo}' is not in the public allowlist"})
+            query = str(args.get("query", "")).strip()[:200]
+            if not query:
+                return json.dumps({"error": "query is required"})
+            limit = max(1, min(8, int(args.get("limit", 5))))
+            gh_headers = {"User-Agent": "somtum-ai-bot/1.0", "Accept": "application/vnd.github+json"}
+
+            discussions: list[dict[str, Any]] = []
+            try:
+                rd = await http.get(
+                    f"https://github.com/{repo}/discussions",
+                    params={"discussions_q": query},
+                    headers={"User-Agent": "somtum-ai-bot/1.0"},
+                    timeout=10.0,
+                )
+                if rd.is_success:
+                    seen: set[int] = set()
+                    for m in re.finditer(
+                        rf'href="/{re.escape(repo)}/discussions/(\d+)"[^>]*>(.*?)</a>',
+                        rd.text,
+                        re.S,
+                    ):
+                        num = int(m.group(1))
+                        title = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", m.group(2)))).strip()
+                        if not title or num in seen:
+                            continue
+                        seen.add(num)
+                        discussions.append({
+                            "number": num,
+                            "title": title[:160],
+                            "url": f"https://github.com/{repo}/discussions/{num}",
+                        })
+                        if len(discussions) >= limit:
+                            break
+            except Exception:
+                pass
+
+            issues: list[dict[str, Any]] = []
+            try:
+                ri = await http.get(
+                    "https://api.github.com/search/issues",
+                    params={"q": f"repo:{repo} {query}", "per_page": limit},
+                    headers=gh_headers,
+                    timeout=10.0,
+                )
+                if ri.is_success:
+                    for it in (ri.json().get("items") or [])[:limit]:
+                        issues.append({
+                            "number": it.get("number"),
+                            "title": (it.get("title") or "")[:160],
+                            "state": it.get("state"),
+                            "comments": it.get("comments"),
+                            "url": it.get("html_url"),
+                        })
+            except Exception:
+                pass
+
+            return json.dumps({"repo": repo, "query": query, "discussions": discussions, "issues": issues})
+
+        if name == "read_github_thread":
+            repo = str(args.get("repo", "ppy/osu")).strip()
+            if repo not in PUBLIC_GITHUB_REPOS:
+                return json.dumps({"error": f"Repo '{repo}' is not in the public allowlist"})
+            kind = "issue" if str(args.get("kind", "discussion")).lower() == "issue" else "discussion"
+            number = int(args["number"])
+            if kind == "issue":
+                gh_headers = {"User-Agent": "somtum-ai-bot/1.0", "Accept": "application/vnd.github+json"}
+                ri = await http.get(f"https://api.github.com/repos/{repo}/issues/{number}", headers=gh_headers, timeout=10.0)
+                if not ri.is_success:
+                    return json.dumps({"error": f"Issue lookup failed (HTTP {ri.status_code})"})
+                data = ri.json()
+                comments_out: list[str] = []
+                rc = await http.get(
+                    f"https://api.github.com/repos/{repo}/issues/{number}/comments",
+                    params={"per_page": 8},
+                    headers=gh_headers,
+                    timeout=10.0,
+                )
+                if rc.is_success:
+                    for c in rc.json()[:8]:
+                        user = (c.get("user") or {}).get("login", "?")
+                        comments_out.append(f"{user}: {(c.get('body') or '')[:600]}")
+                return json.dumps({
+                    "repo": repo,
+                    "kind": "issue",
+                    "number": number,
+                    "title": data.get("title"),
+                    "state": data.get("state"),
+                    "url": data.get("html_url"),
+                    "body": (data.get("body") or "")[:1500],
+                    "comments": comments_out,
+                })
+            # Discussion HTML parse (public, no token required)
+            rd = await http.get(
+                f"https://github.com/{repo}/discussions/{number}",
+                headers={"User-Agent": "somtum-ai-bot/1.0"},
+                timeout=10.0,
+            )
+            if not rd.is_success:
+                return json.dumps({"error": f"Discussion lookup failed (HTTP {rd.status_code})"})
+            tm = re.search(r"<title>(.*?)</title>", rd.text, re.S)
+            title = html.unescape(tm.group(1)).strip() if tm else f"Discussion #{number}"
+            raw_blocks = re.findall(r'<td[^>]*class="[^"]*comment-body[^"]*"[^>]*>(.*?)</td>', rd.text, re.S)
+            cleaned_blocks: list[str] = []
+            for b in raw_blocks:
+                txt = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", b))).strip()
+                if txt:
+                    cleaned_blocks.append(txt[:700])
+            # Keep OP + first 3 replies + last 4 replies (where accepted fixes usually live)
+            if len(cleaned_blocks) > 8:
+                cleaned_blocks = cleaned_blocks[:4] + cleaned_blocks[-4:]
+            return json.dumps({
+                "repo": repo,
+                "kind": "discussion",
+                "number": number,
+                "title": title,
+                "url": f"https://github.com/{repo}/discussions/{number}",
+                "posts": cleaned_blocks,
+            })
+
+        if name == "read_public_source_file":
+            repo = str(args.get("repo", "somtum-fun/TumThai")).strip()
+            branch = PUBLIC_GITHUB_REPOS.get(repo)
+            if not branch:
+                return json.dumps({"error": f"Repo '{repo}' is not in the public allowlist"})
+            path = str(args.get("path") or "").strip().lstrip("/")
+            if path:
+                if ".." in path.split("/"):
+                    return json.dumps({"error": "Invalid path"})
+                r = await http.get(
+                    f"https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+                    headers={"User-Agent": "somtum-ai-bot/1.0"},
+                    timeout=10.0,
+                )
+                if not r.is_success:
+                    return json.dumps({"error": f"File fetch failed (HTTP {r.status_code})"})
+                return json.dumps({
+                    "repo": repo,
+                    "path": path,
+                    "url": f"https://github.com/{repo}/blob/{branch}/{path}",
+                    "content": r.text[:6000],
+                })
+            query = str(args.get("query") or "").strip().lower()
+            if not query:
+                return json.dumps({"error": "Provide either 'path' or 'query'"})
+            import time as _time
+            now = _time.monotonic()
+            cached = _github_tree_cache.get(repo)
+            if cached and now - cached[1] < 900:
+                files = cached[0]
+            else:
+                rt = await http.get(
+                    f"https://api.github.com/repos/{repo}/git/trees/{branch}",
+                    params={"recursive": "1"},
+                    headers={"User-Agent": "somtum-ai-bot/1.0", "Accept": "application/vnd.github+json"},
+                    timeout=15.0,
+                )
+                if not rt.is_success:
+                    return json.dumps({"error": f"Repo tree lookup failed (HTTP {rt.status_code})"})
+                files = [item["path"] for item in (rt.json().get("tree") or []) if item.get("type") == "blob"]
+                _github_tree_cache[repo] = (files, now)
+            matches = [f for f in files if query in f.lower()][:25]
+            return json.dumps({"repo": repo, "query": query, "matches": matches})
 
         if name == "read_channel_polls":
             if discord_channel is None:
