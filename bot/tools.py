@@ -837,26 +837,32 @@ async def execute_tool(
                     return []
 
             async def _github() -> list[dict[str, Any]]:
+                out_gh: list[dict[str, Any]] = []
+                gh_hdr = {**ua_hdr, "Accept": "application/vnd.github+json"}
                 try:
-                    rg = await http.get(
-                        "https://api.github.com/search/issues",
-                        params={"q": query, "per_page": 3},
-                        headers={**ua_hdr, "Accept": "application/vnd.github+json"},
-                        timeout=8.0,
+                    rr, rg = await asyncio.gather(
+                        http.get("https://api.github.com/search/repositories", params={"q": query, "per_page": 4}, headers=gh_hdr, timeout=8.0),
+                        http.get("https://api.github.com/search/issues", params={"q": query, "per_page": 3}, headers=gh_hdr, timeout=8.0),
                     )
-                    if not rg.is_success:
-                        return []
-                    return [
-                        {
-                            "source": "github",
-                            "title": it.get("title"),
-                            "url": it.get("html_url"),
-                            "snippet": (it.get("body") or "")[:220].replace("\n", " "),
-                        }
-                        for it in (rg.json().get("items") or [])[:3]
-                    ]
+                    if rr.is_success:
+                        for it in (rr.json().get("items") or [])[:4]:
+                            out_gh.append({
+                                "source": "github-repo",
+                                "title": f"{it.get('full_name')} ({it.get('stargazers_count', 0)}★)",
+                                "url": it.get("html_url"),
+                                "snippet": (it.get("description") or "")[:240],
+                            })
+                    if rg.is_success:
+                        for it in (rg.json().get("items") or [])[:3]:
+                            out_gh.append({
+                                "source": "github-issue",
+                                "title": it.get("title"),
+                                "url": it.get("html_url"),
+                                "snippet": (it.get("body") or "")[:220].replace("\n", " "),
+                            })
                 except Exception:
-                    return []
+                    pass
+                return out_gh
 
             async def _stackex() -> list[dict[str, Any]]:
                 try:
