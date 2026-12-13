@@ -482,8 +482,10 @@ class SomtumAIBot(discord.Client):
                 kwargs: dict = {
                     "model": self.router.model,
                     "messages": messages,
-                    "max_tokens": 400,
+                    "max_tokens": 1024,
                 }
+                if self.router.provider == "gemini" and "gemini-4" in self.router.model:
+                    kwargs["reasoning_effort"] = "low"
                 if allow_tools:
                     kwargs["tools"] = TOOL_SCHEMAS
                     kwargs["tool_choice"] = "auto"
