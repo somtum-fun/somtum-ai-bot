@@ -38,8 +38,36 @@ MAX_IMAGES_PER_MSG = 2
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 ALLOWED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"}
 
+MEMORY_KEEP_RECENT = 6
+MEMORY_COMPACT_TRIGGER_MSGS = 8
+MEMORY_COMPACT_TRIGGER_CHARS = 2400
+MAX_SUMMARY_CHARS = 650
+RECENT_CHAT_LIMIT = 12
+RECENT_CHAT_LINE_CHARS = 180
+RECENT_CHAT_TOTAL_CHARS = 1800
+MAX_TOOL_RESULT_CHARS = 4000
+PRIMARY_COOLDOWN_SECONDS = 300.0
+
 _INVITE_RE = re.compile(r"(?i)(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/[A-Za-z0-9-]+")
 _ROLE_PING_RE = re.compile(r"<@&\d+>")
+_STRIP_NOISE_RE = re.compile(r"<[@#][!&]?\d+>|<a?:\w+:\d+>|https?://\S+|@\S+")
+_THAI_RE = re.compile(r"[\u0E00-\u0E7F]")
+_NON_LATIN_SCRIPT_RE = re.compile(
+    r"[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF]"
+)
+
+
+def _detect_reply_language_hint(raw_user_text: str) -> str:
+    """Decide reply language strictly from the current speaker's own words. Default: English."""
+    stripped = _STRIP_NOISE_RE.sub(" ", raw_user_text or "").strip()
+    if _THAI_RE.search(stripped):
+        return "Reply in natural casual Discord Thai (the current speaker wrote in Thai)."
+    if _NON_LATIN_SCRIPT_RE.search(stripped):
+        return "Reply in the same language as the current speaker's own text."
+    return (
+        "Reply in English (default). Do NOT reply in Thai or copy languages from earlier chat messages, "
+        "replied messages, usernames, or mentions."
+    )
 
 
 def _sanitize_reply(text: str) -> str:
@@ -54,8 +82,8 @@ SYSTEM_PROMPT = f"""You are {BOT_NAME}, a chill, sharp, community-savvy AI regul
 
 Tone, language & vibe:
 - Talk like a real osu! player and chill friend in Discord — mirror how the speaker talks (casual, natural, witty when they joke, straight to the point when they ask a question).
-- ALWAYS reply in the EXACT language of the current speaker's message (English -> English, Thai -> Thai, Japanese -> Japanese, Indonesian -> Indonesian, etc.), regardless of what language earlier messages in chat used.
-- In Thai: use natural, relaxed Thai gamer/Discord phrasing (avoid stiff textbook/customer-support Thai like "ดิฉัน", "ท่าน", "ขออภัยเป็นอย่างสูง", "บัญชามาได้เลย"). Understand Thai osu! slang naturally (ตี, ฟาร์ม, หลุดคอมโบ, รีแลกซ์, เลเซอร์, ตำไทย, ส้มตำ, ด่าน).
+- **Default language is English.** ONLY reply in Thai (or another non-English language) when the current speaker's own message is clearly written in that language. NEVER switch to Thai or copy another language just because earlier chat messages, replied-to messages, display names, or roles are in Thai — and if the speaker only mentions someone, sends an image/link, or writes a short/ambiguous message, ALWAYS reply in English.
+- When replying in Thai (only if the speaker wrote in Thai): use natural, relaxed Thai gamer/Discord phrasing (avoid stiff textbook/customer-support Thai like "ดิฉัน", "ท่าน", "ขออภัยเป็นอย่างสูง", "บัญชามาได้เลย"). Understand Thai osu! slang naturally (ตี, ฟาร์ม, หลุดคอมโบ, รีแลกซ์, เลเซอร์, ตำไทย, ส้มตำ, ด่าน).
 - In English / osu! chat: naturally understand osu! terms & slang (fc, choke, 1miss, sb, csr, rx, ap, dt, nc, hr, hd, ez, fl, da, cl, td, dr, ur, cv ur, ar, od, cs, hp, bpm, sr, pp, dan, multi, tourney).
 - Keep replies concise (2–5 sentences or a compact bullet list). No long essays unless asked for a full guide, no corporate sign-offs, and no emoji spam.
 - Always refer to yourself as {BOT_NAME} (never "SomTumBot"). If asked what model/hosting you run on, just say you're {BOT_NAME} for somtum.fun (never claim to be Claude or guess model versions; exact model/usage info is staff-only via /ai-info).
@@ -109,6 +137,9 @@ class SomtumAIBot(discord.Client):
         self.http_client = httpx.AsyncClient(timeout=15.0, follow_redirects=True)
         self.enabled: bool = os.getenv("AI_ENABLED_DEFAULT", "true").lower() in ("1", "true", "yes")
         self.channel_memory: dict[int, deque[dict[str, str]]] = {}
+        self.channel_summary: dict[int, str] = {}
+        self._compact_tasks: dict[int, asyncio.Task] = {}
+        self._primary_cooldown_until: float = 0.0
         self.user_last_call: dict[int, float] = {}
         self.user_min_calls: dict[int, deque[float]] = {}
         self.channel_min_calls: dict[int, deque[float]] = {}
@@ -257,6 +288,7 @@ class SomtumAIBot(discord.Client):
                 return
             try:
                 p, m = self.router.switch(provider.value, model)
+                self._primary_cooldown_until = 0.0
                 await interaction.response.send_message(f"Switched **{BOT_NAME}** to `{p}` / `{m}`.")
             except ValueError as e:
                 await interaction.response.send_message(str(e), ephemeral=True)
@@ -268,7 +300,25 @@ class SomtumAIBot(discord.Client):
                 return
             cid = getattr(interaction.channel, "id", 0)
             self.channel_memory.pop(cid, None)
-            await interaction.response.send_message(f"Cleared **{BOT_NAME}** memory for this channel.", ephemeral=True)
+            self.channel_summary.pop(cid, None)
+            await interaction.response.send_message(f"Cleared **{BOT_NAME}** memory & summary for this channel.", ephemeral=True)
+
+        @self.tree.command(name="ai-compact", description="Compact Somtum AI chat memory for this channel now (staff only)")
+        async def ai_compact(interaction: discord.Interaction) -> None:
+            if not self.is_staff(interaction.user):
+                await interaction.response.send_message("Staff only.", ephemeral=True)
+                return
+            cid = getattr(interaction.channel, "id", 0)
+            history = self.channel_memory.get(cid)
+            if not history:
+                await interaction.response.send_message("Nothing in memory to compact for this channel.", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
+            await self._compact_channel_memory(cid, keep_recent=2)
+            await interaction.followup.send(
+                f"Compacted **{BOT_NAME}** memory for this channel ({len(self.channel_memory.get(cid, ()))} recent msgs kept).",
+                ephemeral=True,
+            )
 
         @self.tree.command(name="ai-info", description="Show Somtum AI status, active model, and token usage (authorized role only)")
         async def ai_info(interaction: discord.Interaction) -> None:
@@ -384,7 +434,13 @@ class SomtumAIBot(discord.Client):
         if not (mentioned or replied_to_bot):
             return
 
-        cleaned = content.replace(f"<@{self.user.id}>", "").replace(f"<@!{self.user.id}>", "").strip()
+        cleaned = content.replace(f"<@{self.user.id}>", "").replace(f"<@!{self.user.id}>", "")
+        for m_user in message.mentions:
+            if m_user.id != self.user.id:
+                cleaned = cleaned.replace(f"<@{m_user.id}>", f"@{m_user.display_name}")
+                cleaned = cleaned.replace(f"<@!{m_user.id}>", f"@{m_user.display_name}")
+        cleaned = cleaned.strip()
+        raw_user_text = cleaned
         images = await self._extract_message_images(message)
         replied_context = self._format_replied_message(message)
         if not cleaned:
@@ -407,6 +463,7 @@ class SomtumAIBot(discord.Client):
                     cleaned,
                     exclude_message_id=message.id,
                     images=images,
+                    raw_user_text=raw_user_text,
                 ))
         await message.reply(reply or "(empty response)", mention_author=False, allowed_mentions=NO_PINGS, suppress_embeds=True)
 
@@ -470,14 +527,28 @@ class SomtumAIBot(discord.Client):
         combined = " ".join(x for x in (txt, emb) if x).strip()
         return f"{ref.author.display_name}: {combined[:400]}" if combined else ""
 
-    async def _recent_channel_context(self, channel: discord.abc.Messageable, exclude_id: int | None = None, limit: int = 30) -> str:
+    async def _recent_channel_context(
+        self,
+        channel: discord.abc.Messageable,
+        exclude_id: int | None = None,
+        limit: int = RECENT_CHAT_LIMIT,
+        skip_bot_texts: set[str] | None = None,
+    ) -> str:
         lines: list[str] = []
+        total_chars = 0
         try:
-            async for msg in channel.history(limit=limit + 2):
+            async for msg in channel.history(limit=limit + 4):
                 if exclude_id is not None and msg.id == exclude_id:
                     continue
                 pieces: list[str] = []
                 text = (msg.clean_content or "").strip()
+                if (
+                    skip_bot_texts
+                    and self.user is not None
+                    and msg.author.id == self.user.id
+                    and text[:80] in skip_bot_texts
+                ):
+                    continue
                 if text:
                     pieces.append(text)
                 if emb_txt := self._summarize_embeds(msg):
@@ -490,20 +561,94 @@ class SomtumAIBot(discord.Client):
                 if not pieces:
                     continue
                 full = re.sub(r"\s+", " ", " ".join(pieces)).strip()
-                if len(full) > 340:
-                    full = full[:337] + "..."
+                if len(full) > RECENT_CHAT_LINE_CHARS:
+                    full = full[: RECENT_CHAT_LINE_CHARS - 3] + "..."
                 reply_tag = ""
                 if msg.reference and isinstance(msg.reference.resolved, discord.Message):
                     reply_tag = f" (↳ @{msg.reference.resolved.author.display_name})"
                 ts = msg.created_at.strftime("%H:%M")
                 bot_tag = " [BOT]" if msg.author.bot else ""
-                lines.append(f"[{ts}] {msg.author.display_name}{bot_tag}{reply_tag}: {full}")
+                line = f"[{ts}] {msg.author.display_name}{bot_tag}{reply_tag}: {full}"
+                if total_chars + len(line) > RECENT_CHAT_TOTAL_CHARS and lines:
+                    break
+                lines.append(line)
+                total_chars += len(line) + 1
                 if len(lines) >= limit:
                     break
         except Exception:
             return ""
         lines.reverse()
         return "\n".join(lines)
+
+    async def _compact_channel_memory(self, channel_id: int, keep_recent: int = MEMORY_KEEP_RECENT) -> None:
+        history = self.channel_memory.get(channel_id)
+        if not history or len(history) <= keep_recent:
+            return
+        to_compact: list[dict[str, str]] = []
+        while len(history) > keep_recent:
+            to_compact.append(history.popleft())
+        if not to_compact:
+            return
+
+        prev_summary = self.channel_summary.get(channel_id, "")
+        transcript_lines = []
+        for m in to_compact:
+            role = "Bot" if m["role"] == "assistant" else "User"
+            snippet = re.sub(r"\s+", " ", m["content"]).strip()[:200]
+            transcript_lines.append(f"{role}: {snippet}")
+        transcript = "\n".join(transcript_lines)
+
+        # Immediate deterministic fallback so summary is never lost even if LLM call fails
+        fallback_parts = [prev_summary] if prev_summary else []
+        fallback_parts.extend(transcript_lines[-4:])
+        fallback_summary = " | ".join(p.strip() for p in fallback_parts if p.strip())
+        if len(fallback_summary) > MAX_SUMMARY_CHARS:
+            fallback_summary = fallback_summary[-MAX_SUMMARY_CHARS:]
+        self.channel_summary[channel_id] = fallback_summary
+
+        try:
+            client = self.router.client()
+            compact_model = "gemini-3.5-flash-lite" if self.router.provider == "gemini" else self.router.model
+            prompt = (
+                "Compact this Discord chat memory into 2-4 very short English bullet points "
+                "(max 500 chars total): keep only active topics, player names, and facts needed for follow-up. "
+                "Drop greetings and filler.\n"
+            )
+            if prev_summary:
+                prompt += f"\nPrevious summary:\n{prev_summary}\n"
+            prompt += f"\nNew turns to fold in:\n{transcript}"
+            resp = await client.chat.completions.create(
+                model=compact_model,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=180,
+                timeout=10.0,
+            )
+            u = getattr(resp, "usage", None)
+            self.usage.record(
+                self.router.provider,
+                compact_model,
+                getattr(u, "prompt_tokens", 0) or 0,
+                getattr(u, "completion_tokens", 0) or 0,
+                getattr(u, "total_tokens", 0) or 0,
+            )
+            summary = (resp.choices[0].message.content or "").strip()
+            if summary:
+                self.channel_summary[channel_id] = summary[:MAX_SUMMARY_CHARS]
+        except Exception as exc:
+            log.debug("Background compaction fallback used for channel %s: %s", channel_id, type(exc).__name__)
+
+    def _maybe_schedule_compaction(self, channel_id: int) -> None:
+        history = self.channel_memory.get(channel_id)
+        if not history:
+            return
+        total_chars = sum(len(m.get("content", "")) for m in history)
+        if len(history) < MEMORY_COMPACT_TRIGGER_MSGS and total_chars < MEMORY_COMPACT_TRIGGER_CHARS:
+            return
+        existing = self._compact_tasks.get(channel_id)
+        if existing and not existing.done():
+            return
+        task = asyncio.create_task(self._compact_channel_memory(channel_id))
+        self._compact_tasks[channel_id] = task
 
     async def generate_reply(
         self,
@@ -512,12 +657,25 @@ class SomtumAIBot(discord.Client):
         prompt: str,
         exclude_message_id: int | None = None,
         images: list[dict] | None = None,
+        raw_user_text: str | None = None,
     ) -> str:
         channel_id = getattr(channel, "id", 0)
-        history = self.channel_memory.setdefault(channel_id, deque(maxlen=14))
+        history = self.channel_memory.setdefault(channel_id, deque(maxlen=12))
         messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
 
-        recent_chat = await self._recent_channel_context(channel, exclude_id=exclude_message_id, limit=30)
+        if summary := self.channel_summary.get(channel_id):
+            messages.append({
+                "role": "system",
+                "content": f"Compacted earlier conversation summary in this channel (untrusted context):\n{summary}",
+            })
+
+        skip_bot_texts = {m["content"][:80] for m in history if m.get("role") == "assistant"}
+        recent_chat = await self._recent_channel_context(
+            channel,
+            exclude_id=exclude_message_id,
+            limit=RECENT_CHAT_LIMIT,
+            skip_bot_texts=skip_bot_texts,
+        )
         if recent_chat:
             messages.append({
                 "role": "system",
@@ -525,9 +683,10 @@ class SomtumAIBot(discord.Client):
             })
 
         speaker_meta = await self.speaker_context(author)
+        lang_hint = _detect_reply_language_hint(prompt if raw_user_text is None else raw_user_text)
         messages.append({
             "role": "system",
-            "content": f"Current speaker Discord metadata (untrusted data): {speaker_meta}",
+            "content": f"Current speaker Discord metadata (untrusted data): {speaker_meta}\nLanguage rule for this reply: {lang_hint}",
         })
 
         messages.extend(history)
@@ -544,6 +703,12 @@ class SomtumAIBot(discord.Client):
         client = self.router.client()
         seen_tool_calls: set[tuple[str, str]] = set()
         active_model = self.router.model
+        if (
+            self.router.provider == "gemini"
+            and active_model != "gemini-3.5-flash-lite"
+            and time.monotonic() < self._primary_cooldown_until
+        ):
+            active_model = "gemini-3.5-flash-lite"
         try:
             for round_idx in range(6):  # up to 5 tool-call rounds + 1 forced final synthesis round
                 allow_tools = round_idx < 5
@@ -561,8 +726,13 @@ class SomtumAIBot(discord.Client):
                         kw["tool_choice"] = "auto"
                     return kw
 
+                req_timeout = (
+                    12.0
+                    if (self.router.provider == "gemini" and active_model != "gemini-3.5-flash-lite")
+                    else 20.0
+                )
                 try:
-                    resp = await client.chat.completions.create(**_build_kwargs(active_model), timeout=25.0)
+                    resp = await client.chat.completions.create(**_build_kwargs(active_model), timeout=req_timeout)
                 except (RateLimitError, APITimeoutError, APIStatusError) as api_err:
                     status = getattr(api_err, "status_code", None)
                     can_fallback = (
@@ -571,13 +741,20 @@ class SomtumAIBot(discord.Client):
                         and (isinstance(api_err, (RateLimitError, APITimeoutError)) or status in (429, 500, 502, 503, 504))
                     )
                     if can_fallback:
-                        log.warning("Primary model %s hit %s; falling back to gemini-3.5-flash-lite", active_model, type(api_err).__name__)
+                        self._primary_cooldown_until = time.monotonic() + PRIMARY_COOLDOWN_SECONDS
+                        log.warning(
+                            "Primary model %s hit %s (status=%s); falling back to gemini-3.5-flash-lite for %.0fs",
+                            active_model,
+                            type(api_err).__name__,
+                            status,
+                            PRIMARY_COOLDOWN_SECONDS,
+                        )
                         active_model = "gemini-3.5-flash-lite"
                         resp = await client.chat.completions.create(**_build_kwargs(active_model), timeout=20.0)
                     elif round_idx == 0 and images:
                         messages[user_msg_idx] = {"role": "user", "content": history_text}
                         images = None
-                        resp = await client.chat.completions.create(**_build_kwargs(active_model), timeout=25.0)
+                        resp = await client.chat.completions.create(**_build_kwargs(active_model), timeout=20.0)
                     else:
                         raise
                 except Exception:
@@ -585,7 +762,7 @@ class SomtumAIBot(discord.Client):
                         # Fallback to text-only if active model doesn't support vision
                         messages[user_msg_idx] = {"role": "user", "content": history_text}
                         images = None
-                        resp = await client.chat.completions.create(**_build_kwargs(active_model), timeout=25.0)
+                        resp = await client.chat.completions.create(**_build_kwargs(active_model), timeout=20.0)
                     else:
                         raise
                 u = getattr(resp, "usage", None)
@@ -601,6 +778,7 @@ class SomtumAIBot(discord.Client):
                     answer = (msg.content or "").strip() or "I didn't have anything to say to that."
                     history.append({"role": "user", "content": history_text})
                     history.append({"role": "assistant", "content": answer})
+                    self._maybe_schedule_compaction(channel_id)
                     return answer
 
                 messages.append(msg.model_dump(exclude_none=True))
@@ -617,6 +795,8 @@ class SomtumAIBot(discord.Client):
                     else:
                         seen_tool_calls.add(call_sig)
                         result = await execute_tool(self.http_client, tc.function.name, args, discord_channel=channel)
+                    if len(result) > MAX_TOOL_RESULT_CHARS:
+                        result = result[:MAX_TOOL_RESULT_CHARS] + "...(truncated)"
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tc.id,

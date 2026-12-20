@@ -93,10 +93,11 @@ class LLMRouter:
                     api_key=api_key,
                     azure_endpoint=endpoint,
                     api_version=api_version,
-                    timeout=45.0,
+                    timeout=25.0,
+                    max_retries=0,
                 )
             else:
-                kwargs: dict = {"api_key": api_key, "timeout": 45.0}
+                kwargs: dict = {"api_key": api_key, "timeout": 25.0, "max_retries": 0}
                 if spec.base_url:
                     kwargs["base_url"] = spec.base_url
                 self._clients[self.provider] = AsyncOpenAI(**kwargs)
