@@ -26,6 +26,7 @@ BOT_NAME = os.getenv("BOT_NAME", "Somtum.AI")
 STAFF_ROLE_IDS = {int(x) for x in os.getenv("STAFF_ROLE_IDS", "").split(",") if x.strip().isdigit()}
 ALLOWED_CHANNEL_IDS = {int(x) for x in os.getenv("ALLOWED_CHANNEL_IDS", "").split(",") if x.strip().isdigit()}
 USER_COOLDOWN = float(os.getenv("USER_COOLDOWN_SECONDS", "8"))
+MAX_TOKENS_PER_DAY = int(os.getenv("MAX_TOKENS_PER_DAY", "0"))
 MAX_REPLIES_PER_HOUR = int(os.getenv("MAX_REPLIES_PER_HOUR", "120"))
 MAX_CHANNEL_REPLIES_PER_MIN = int(os.getenv("MAX_CHANNEL_REPLIES_PER_MIN", "10"))
 MAX_USER_REPLIES_PER_MIN = int(os.getenv("MAX_USER_REPLIES_PER_MIN", "4"))
@@ -212,6 +213,9 @@ class SomtumAIBot(discord.Client):
     def channel_allowed(self, channel_id: int) -> bool:
         return not ALLOWED_CHANNEL_IDS or channel_id in ALLOWED_CHANNEL_IDS
 
+    def token_budget_exhausted(self) -> bool:
+        return MAX_TOKENS_PER_DAY > 0 and self.usage.summary()["today"]["total_tokens"] >= MAX_TOKENS_PER_DAY
+
     def check_rate_limit(self, user_id: int, channel_id: int, is_staff: bool) -> tuple[bool, str | None]:
         """Returns (allowed, optional_user_notice). Silent drops return (False, None)."""
         now = time.monotonic()
@@ -256,6 +260,9 @@ class SomtumAIBot(discord.Client):
                 return False, None
             u_q.append(now)
             ch_q.append(now)
+
+        if self.token_budget_exhausted():
+            return False, "Daily AI token budget reached."
 
         if len(self.reply_timestamps) >= MAX_REPLIES_PER_HOUR:
             return False, ("Hourly AI reply limit reached." if is_staff else None)
@@ -385,6 +392,9 @@ class SomtumAIBot(discord.Client):
                 return
             if not isinstance(interaction.channel, discord.TextChannel):
                 await interaction.response.send_message("Use `/ai` in a text channel.", ephemeral=True)
+                return
+            if not self.channel_allowed(interaction.channel.id):
+                await interaction.response.send_message("Somtum AI is disabled in this channel.", ephemeral=True)
                 return
             allowed, err = self.check_rate_limit(interaction.user.id, interaction.channel.id, self.is_staff(interaction.user))
             if not allowed:
@@ -609,6 +619,9 @@ class SomtumAIBot(discord.Client):
             fallback_summary = fallback_summary[-MAX_SUMMARY_CHARS:]
         self.channel_summary[channel_id] = fallback_summary
 
+        if self.token_budget_exhausted():
+            return
+
         try:
             client = self.router.client()
             compact_model = "gemini-3.5-flash-lite" if self.router.provider == "gemini" else self.router.model
@@ -714,6 +727,8 @@ class SomtumAIBot(discord.Client):
             active_model = "gemini-3.5-flash-lite"
         try:
             for round_idx in range(6):  # up to 5 tool-call rounds + 1 forced final synthesis round
+                if self.token_budget_exhausted():
+                    return "Daily AI token budget reached."
                 allow_tools = round_idx < 5
 
                 def _build_kwargs(m_name: str) -> dict:
